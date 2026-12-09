@@ -1,46 +1,193 @@
-name: Docker Publish
+
+name: Build and Release ARM64 Docker Image
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Application version (e.g. 2.1.6)"
+        required: true
+        type: string
+
+      publish_release:
+        description: "Generate ARM64 Docker archive and publish GitHub Release"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  IMAGE_NAME: ghcr.io/1dok/solara
 
 jobs:
-  build-and-push-image:
+  build:
+    name: Build ARM64 Docker Image
     runs-on: ubuntu-latest
+
+    # Only allow manual builds from arm64-deploy
+    if: github.ref == 'refs/heads/arm64-deploy'
+
     permissions:
-      contents: read
+      contents: write
       packages: write
 
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+
     steps:
-      - name: Checkout repository
+      - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Log in to the Container registry
+      - name: Validate version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $APP_VERSION"
+            echo "Expected format: 2.1.6"
+            exit 1
+          fi
+
+          echo "Application version: $APP_VERSION"
+
+      - name: Set image tags
+        shell: bash
+        run: |
+          echo "VERSION_TAG=v${APP_VERSION}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${APP_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels) for Docker
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+      - name: Build ARM64 Docker image
+        uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: |
+            ghcr.io/1dok/solara:${{ env.VERSION_TAG }}
+            ghcr.io/1dok/solara:latest
+          labels: |
+            org.opencontainers.image.title=Solara
+            org.opencontainers.image.source=https://github.com/1dok/Solara
+            org.opencontainers.image.version=${{ env.APP_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Push Docker images to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker push "${IMAGE_NAME}:${VERSION_TAG}"
+          docker push "${IMAGE_NAME}:latest"
+
+      # Only generate offline archive when publish_release=true
+      - name: Generate ARM64 Docker archive
+        if: inputs.publish_release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="solara-arm64.tar.gz"
+          CHECKSUM="solara-arm64.tar.gz.sha256"
+
+          echo "Saving Docker images..."
+
+          docker save \
+            "${IMAGE_NAME}:${VERSION_TAG}" \
+            "${IMAGE_NAME}:latest" \
+            -o /tmp/solara-arm64.tar
+
+          echo "Compressing Docker archive..."
+
+          gzip -1 -f /tmp/solara-arm64.tar
+
+          mv /tmp/solara-arm64.tar.gz "$ARCHIVE"
+
+          echo "Generating SHA256..."
+
+          sha256sum "$ARCHIVE" > "$CHECKSUM"
+
+          echo "Archive:"
+          ls -lh "$ARCHIVE" "$CHECKSUM"
+
+          cat "$CHECKSUM"
+
+      # Remove previous release and tag with the same version
+      - name: Remove existing Release and tag
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking existing release: ${RELEASE_TAG}"
+
+          gh release delete "$RELEASE_TAG" \
+            --yes \
+            --cleanup-tag || true
+
+          # Also remove a leftover Git tag if one exists
+          gh api \
+            --method DELETE \
+            "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+            || true
+
+      - name: Create GitHub Release
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh release create "$RELEASE_TAG" \
+            solara-arm64.tar.gz \
+            solara-arm64.tar.gz.sha256 \
+            --target "$GITHUB_SHA" \
+            --title "Solara ${APP_VERSION} ARM64" \
+            --notes "ARM64 Docker image archive for Solara.
+
+          Docker image:
+          ${IMAGE_NAME}:${VERSION_TAG}
+          ${IMAGE_NAME}:latest
+
+          Architecture: linux/arm64
+
+          Load on the target device:
+          docker load -i solara-arm64.tar.gz
+
+          SHA256 checksum is provided as a separate attachment." \
+            --latest
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## Solara ARM64 Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: ${APP_VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Architecture: linux/arm64" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image: ${IMAGE_NAME}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version tag: ${VERSION_TAG:-not set}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Latest tag: latest" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release requested: ${PUBLISH_RELEASE}" >> "$GITHUB_STEP_SUMMARY"
